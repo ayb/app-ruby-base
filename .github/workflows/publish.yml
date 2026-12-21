@@ -1,0 +1,122 @@
+name: Publish Images
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  load_versions:
+    name: Load Ruby Version Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Parse versions.json
+        id: versions
+        run: |
+          matrix=$(jq -c '.' versions.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Build & Push (Ruby ${{ matrix.ruby }})
+    needs: load_versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.load_versions.outputs.matrix) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          RUBY_VER: ${{ matrix.ruby }}
+          ALIASES_JSON: ${{ toJson(matrix.aliases) }}
+          IS_DEFAULT: ${{ matrix.default }}
+        run: |
+          repo="ghcr.io/ayb/app-ruby-base"
+          builder_tags="${repo}:${RUBY_VER}-slim-builder
+          ${repo}:${RUBY_VER}-builder"
+          runtime_tags="${repo}:${RUBY_VER}-slim
+          ${repo}:${RUBY_VER}"
+
+          for alias in $(echo "$ALIASES_JSON" | jq -r '.[]'); do
+            builder_tags="${builder_tags}
+          ${repo}:${alias}-slim-builder
+          ${repo}:${alias}-builder"
+            runtime_tags="${runtime_tags}
+          ${repo}:${alias}-slim
+          ${repo}:${alias}"
+          done
+
+          if [ "$IS_DEFAULT" = "true" ]; then
+            builder_tags="${builder_tags}
+          ${repo}:builder-latest"
+            runtime_tags="${runtime_tags}
+          ${repo}:latest"
+          fi
+
+          # Strip leading indentation
+          builder_tags=$(echo "$builder_tags" | sed 's/^[[:space:]]*//')
+          runtime_tags=$(echo "$runtime_tags" | sed 's/^[[:space:]]*//')
+
+          {
+            echo "builder<<EOF"
+            echo "$builder_tags"
+            echo "EOF"
+            echo "runtime<<EOF"
+            echo "$runtime_tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push builder image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: builder
+          push: true
+          build-args: |
+            RUBY_VERSION=${{ matrix.ruby }}
+            BUNDLER_VERSION=${{ matrix.bundler }}
+          tags: ${{ steps.tags.outputs.builder }}
+          cache-from: type=registry,ref=ghcr.io/ayb/app-ruby-base:buildcache-${{ matrix.ruby }}
+          cache-to: type=registry,ref=ghcr.io/ayb/app-ruby-base:buildcache-${{ matrix.ruby }},mode=max
+
+      - name: Build and push runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: true
+          build-args: |
+            RUBY_VERSION=${{ matrix.ruby }}
+            BUNDLER_VERSION=${{ matrix.bundler }}
+          tags: ${{ steps.tags.outputs.runtime }}
+          cache-from: type=registry,ref=ghcr.io/ayb/app-ruby-base:buildcache-${{ matrix.ruby }}
+          cache-to: type=registry,ref=ghcr.io/ayb/app-ruby-base:buildcache-${{ matrix.ruby }},mode=max

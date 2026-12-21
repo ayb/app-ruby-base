@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+      - '!master'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pull_request:
+    name: Create Pull Request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Create Pull Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST_BRANCH: "master"
+          PULL_REQUEST_TITLE: ${{ github.event.head_commit.message }}
+          PULL_REQUEST_BODY: ${{ github.event.head_commit.message }}
+        run: |
+          branch="${GITHUB_REF_NAME:-${GITHUB_REF#refs/heads/}}"
+          existing_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$PULL_REQUEST_BRANCH" --head "$branch" --state open --json number --jq '.[0].number')
+          if [ -n "$existing_pr" ]; then
+            echo "Open pull request #$existing_pr already exists for $branch -> $PULL_REQUEST_BRANCH; skipping creation."
+            exit 0
+          fi
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base "$PULL_REQUEST_BRANCH" \
+            --head "$branch" \
+            --title "$PULL_REQUEST_TITLE" \
+            --body "$PULL_REQUEST_BODY"
+
+  load_versions:
+    name: Load Ruby Version Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Parse versions.json
+        id: versions
+        run: |
+          matrix=$(jq -c '.' versions.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  test_build:
+    name: Test Build (Ruby ${{ matrix.ruby }})
+    needs: load_versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.load_versions.outputs.matrix) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build builder test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: builder
+          push: false
+          load: true
+          build-args: |
+            RUBY_VERSION=${{ matrix.ruby }}
+            BUNDLER_VERSION=${{ matrix.bundler }}
+          tags: app-ruby-base:test-${{ matrix.ruby }}-builder
+          cache-from: type=registry,ref=ghcr.io/ayb/app-ruby-base:buildcache-${{ matrix.ruby }}
+
+      - name: Build runtime test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: false
+          load: true
+          build-args: |
+            RUBY_VERSION=${{ matrix.ruby }}
+            BUNDLER_VERSION=${{ matrix.bundler }}
+          tags: app-ruby-base:test-${{ matrix.ruby }}-runtime
+          cache-from: type=registry,ref=ghcr.io/ayb/app-ruby-base:buildcache-${{ matrix.ruby }}
+
+      - name: Verify Ruby, Bundler, toolchain, and runtime libraries
+        run: |
+          expected_ruby="${{ matrix.ruby }}"
+          expected_bundler="${{ matrix.bundler }}"
+          builder_img="app-ruby-base:test-${expected_ruby}-builder"
+          runtime_img="app-ruby-base:test-${expected_ruby}-runtime"
+
+          for img in "$builder_img" "$runtime_img"; do
+            actual_ruby=$(docker run --rm "$img" ruby -e 'print RUBY_VERSION')
+            actual_bundler=$(docker run --rm "$img" bundle -v | awk '{print $NF}')
+            echo "[$img] Ruby: $actual_ruby (expected $expected_ruby), Bundler: $actual_bundler (expected $expected_bundler)"
+            [ "$actual_ruby" = "$expected_ruby" ]
+            [ "$actual_bundler" = "$expected_bundler" ]
+            docker run --rm "$img" ruby --yjit -e 'raise "YJIT not enabled" unless RubyVM::YJIT.enabled?; puts "YJIT OK"'
+            docker run --rm "$img" ruby -ropenssl -ryaml -rzlib -rpsych -rfiddle -e 'puts "Native extensions OK"'
+          done
+
+          # Runtime image has YJIT and jemalloc enabled by default
+          docker run --rm "$runtime_img" ruby -e 'raise "YJIT not enabled by default" unless RubyVM::YJIT.enabled?; puts "Runtime default YJIT OK"'
+          docker run --rm "$runtime_img" sh -c 'test -L /usr/local/lib/libjemalloc.so.2 && test -L /usr/local/lib/libjemalloc.so && test -e /usr/local/lib/libjemalloc.so.2'
+
+          # Builder image has compilers, headers, and MIME database
+          docker run --rm "$builder_img" sh -c 'command -v gcc && command -v g++ && command -v make && command -v git && command -v pkg-config && test -f /usr/share/mime/packages/freedesktop.org.xml'
+
+          # Runtime image has required runtime tools/libraries and no compilers
+          docker run --rm "$runtime_img" sh -c 'command -v bash && command -v curl && command -v file && command -v psql && (command -v convert || command -v magick) && ldconfig -p | grep -q libvips && ldconfig -p | grep -q libcurl.so.4 && test -f /usr/share/mime/packages/freedesktop.org.xml && ! command -v gcc'
