@@ -1,5 +1,11 @@
 [
   {
+    "ruby": "4.1.0",
+    "bundler": "4.1.4",
+    "aliases": ["4.1"],
+    "default": false
+  },
+  {
     "ruby": "3.3.14",
     "bundler": "4.0.3",
     "aliases": ["3.3"],

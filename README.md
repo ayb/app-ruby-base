@@ -40,6 +40,7 @@ Defined in [`versions.json`](./versions.json):
 
 | Ruby | Bundler | Runtime Tags | Builder Tags |
 | --- | --- | --- | --- |
+| `4.1.0` | `4.1.4` | `4.1.0-slim`, `4.1.0`, `4.1-slim`, `4.1` | `4.1.0-slim-builder`, `4.1.0-builder`, `4.1-slim-builder`, `4.1-builder` |
 | `3.3.14` (default) | `4.0.3` | `3.3.14-slim`, `3.3.14`, `3.3-slim`, `3.3`, `latest` | `3.3.14-slim-builder`, `3.3.14-builder`, `3.3-slim-builder`, `3.3-builder`, `builder-latest` |
 | `3.3.5` | `4.0.3` | `3.3.5-slim`, `3.3.5` | `3.3.5-slim-builder`, `3.3.5-builder` |
 | `3.3.4` | `4.0.3` | `3.3.4-slim`, `3.3.4` | `3.3.4-slim-builder`, `3.3.4-builder` |
